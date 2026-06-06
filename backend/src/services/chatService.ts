@@ -1,6 +1,12 @@
 import { prisma } from "../db/client.js";
 import { env } from "../config/env.js";
-import type { ChatMessage, ChatReply, Sender } from "../domain/types.js";
+import type {
+  AttachmentMeta,
+  ChatMessage,
+  ChatReply,
+  IncomingAttachment,
+  Sender,
+} from "../domain/types.js";
 import { generateReply, friendlyMessage, LlmError } from "./llmService.js";
 
 // After this many recent LLM failures in a conversation, stop retrying the bot
@@ -12,19 +18,39 @@ function toChatMessage(m: {
   id: string;
   sender: string;
   text: string;
+  attachments: string | null;
   createdAt: Date;
 }): ChatMessage {
+  let attachments: AttachmentMeta[] | undefined;
+  if (m.attachments) {
+    try {
+      attachments = JSON.parse(m.attachments) as AttachmentMeta[];
+    } catch {
+      attachments = undefined; // tolerate any legacy/corrupt value
+    }
+  }
   return {
     id: m.id,
     sender: m.sender as Sender,
     text: m.text,
     createdAt: m.createdAt.toISOString(),
+    ...(attachments && attachments.length ? { attachments } : {}),
   };
 }
 
-async function persistMessage(conversationId: string, sender: Sender, text: string) {
+async function persistMessage(
+  conversationId: string,
+  sender: Sender,
+  text: string,
+  attachments?: AttachmentMeta[],
+) {
   return prisma.message.create({
-    data: { conversationId, sender, text },
+    data: {
+      conversationId,
+      sender,
+      text,
+      attachments: attachments && attachments.length ? JSON.stringify(attachments) : null,
+    },
   });
 }
 
@@ -61,6 +87,7 @@ export async function getConversation(
 export async function handleUserMessage(
   rawMessage: string,
   sessionId?: string,
+  attachments: IncomingAttachment[] = [],
 ): Promise<ChatReply> {
   // Defensive truncation (route also validates). Keep working on long input
   // rather than rejecting it.
@@ -74,8 +101,15 @@ export async function handleUserMessage(
     ? conversation.id
     : (await prisma.conversation.create({ data: {} })).id;
 
+  // Store only attachment metadata (not bytes) for history display.
+  const attachmentMeta: AttachmentMeta[] = attachments.map((a) => ({
+    name: a.name,
+    mimeType: a.mimeType,
+    kind: a.kind,
+  }));
+
   // Persist the user's message first so it is never lost, even if the LLM fails.
-  await persistMessage(conversationId, "user", message);
+  await persistMessage(conversationId, "user", message, attachmentMeta);
 
   // Load recent context (most recent N messages) for the LLM.
   const recent = await prisma.message.findMany({
@@ -88,7 +122,7 @@ export async function handleUserMessage(
   const history = ordered.slice(0, -1);
 
   try {
-    const reply = await generateReply(history, message);
+    const reply = await generateReply(history, message, attachments);
     await persistMessage(conversationId, "ai", reply);
     // A successful reply clears any prior escalation state.
     if (conversation?.needsHuman) {

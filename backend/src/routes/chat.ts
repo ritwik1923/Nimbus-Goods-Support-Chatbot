@@ -15,8 +15,8 @@ chatRouter.post("/message", async (req, res, next) => {
       const msg = parsed.error.issues[0]?.message ?? "Invalid request";
       throw new HttpError(400, msg);
     }
-    const { message, sessionId } = parsed.data;
-    const result = await handleUserMessage(message, sessionId);
+    const { message, sessionId, attachments } = parsed.data;
+    const result = await handleUserMessage(message, sessionId, attachments);
     res.json(result);
   } catch (err) {
     next(err);

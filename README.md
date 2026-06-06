@@ -1,9 +1,10 @@
 # Spur — AI Live Chat Support Agent
 
 A small full-stack app that simulates an e-commerce support chat. A customer
-types a question into a chat widget; the backend persists the conversation,
-calls a real LLM (Mistral) with store knowledge + conversation
-history, and returns a contextual reply.
+types a question into a chat widget — and can optionally attach files (images,
+PDFs, text/code) for the agent to analyse; the backend persists the conversation,
+calls a real LLM (Mistral) with store knowledge + conversation history (and any
+attachments), and returns a contextual reply.
 
 Built for the Spur founding-engineer take-home.
 
@@ -50,13 +51,17 @@ re-seeds).
 | Variable             | Required | Default               | Purpose                                            |
 | -------------------- | -------- | --------------------- | -------------------------------------------------- |
 | `MISTRAL_API_KEY`    | **yes**  | —                     | Mistral API key. App refuses to start without it.  |
-| `MISTRAL_MODEL`      | no       | `mistral-small-latest`| Model id. Use `mistral-large-latest` for best quality.|
+| `MISTRAL_MODEL`      | no       | `mistral-small-latest`| Text-turn model. Use `mistral-large-latest` for best quality.|
+| `MISTRAL_VISION_MODEL`| no      | `mistral-medium-latest`| Model for image/PDF attachment turns (see File uploads).|
 | `DATABASE_URL`       | no       | `file:./dev.db`       | SQLite path. Swap for a Postgres URL to use PG.    |
 | `PORT`               | no       | `3001`                | Backend port.                                      |
 | `LLM_MAX_TOKENS`     | no       | `600`                 | Max tokens per reply (cost control).               |
 | `HISTORY_LIMIT`      | no       | `10`                  | Recent messages sent as LLM context (cost control).|
 | `MAX_MESSAGE_CHARS`  | no       | `4000`                | Long messages are truncated to this length.        |
 | `LLM_TIMEOUT_MS`     | no       | `30000`               | Per-request LLM timeout.                           |
+| `MAX_FILES`          | no       | `4`                   | Max attachments per message.                        |
+| `MAX_FILE_BYTES`     | no       | `8000000`             | Max size per attached file (8 MB).                  |
+| `MAX_TEXT_FILE_CHARS`| no       | `12000`               | Chars of a text file injected into the prompt.     |
 | `CORS_ORIGIN`        | no       | `http://localhost:5173` | Comma-separated allowed frontend origins.        |
 
 The startup config is validated with zod — a missing/invalid value fails fast
@@ -87,9 +92,24 @@ Open http://localhost:5173 and chat. Try:
 
 ### `POST /chat/message`
 
-Request: `{ "message": string, "sessionId"?: string }`
+Request:
+```jsonc
+{
+  "message": string,          // optional if attachments are present
+  "sessionId"?: string,       // omit to start a new conversation
+  "attachments"?: [           // optional; up to MAX_FILES
+    {
+      "name": string,
+      "mimeType": string,
+      "kind": "image" | "document" | "text",
+      "data": string          // base64 data URI for image/document; raw text for text
+    }
+  ]
+}
+```
 Response: `{ "reply": string, "sessionId": string, "needsHuman": boolean }`
 
+A request must include a non-empty `message` **or** at least one attachment.
 Omit `sessionId` to start a new conversation; the response returns one to reuse.
 
 ### `GET /chat/:sessionId`
@@ -151,6 +171,32 @@ domain/types.ts       shared domain types (single source of truth)
   `HISTORY_LIMIT` messages are sent so replies are contextual.
 - **Cost control:** `max_tokens` capped (`LLM_MAX_TOKENS`), context window
   capped (`HISTORY_LIMIT`), input truncated (`MAX_MESSAGE_CHARS`).
+
+### File uploads (attachment analysis)
+
+Customers can attach files to a message and the agent analyses them:
+
+- **Images** (`png/jpg/gif/webp`) → sent to the model as an `image_url` part (vision).
+- **PDFs** → sent as a `document_url` part (Mistral document understanding / OCR).
+- **Text & code** (`txt/md/csv/json/yaml/xml` and common source files) → contents
+  are read client-side and injected into the prompt (truncated to
+  `MAX_TEXT_FILE_CHARS`).
+
+Both images and PDFs are passed as base64 data URIs, so **no public file hosting
+is required**. Files are read on the client, validated again on the server
+(`kind`, count ≤ `MAX_FILES`, size ≤ `MAX_FILE_BYTES`), and analysed on the turn
+they are sent. Only attachment **metadata** (name, type, kind) is persisted — not
+the bytes — so history reloads show what was attached while keeping the DB small.
+Past files are not re-sent on later turns; the assistant's reply already captures
+the analysis.
+
+**Model routing.** Image/PDF turns are routed to `MISTRAL_VISION_MODEL`
+(`mistral-medium-latest`) while plain-text turns use the cheaper `MISTRAL_MODEL`
+(`mistral-small-latest`). This was a deliberate, tested choice: under the long
+support-agent system prompt, `mistral-small`'s vision degraded badly (it
+misreported a clearly blue image as "blank"), and surprisingly so did
+`mistral-large`; `mistral-medium` was reliable across repeated runs. Text-file
+analysis is plain text, so it stays on the small model.
 
 ### Guardrails & robustness
 

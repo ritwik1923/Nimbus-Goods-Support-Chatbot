@@ -30,6 +30,10 @@ model Message {
   // src/domain/types.ts is the single source of truth and is enforced in code.
   sender    String
   text      String
+  // JSON array of attachment metadata ({name, mimeType, kind}) for messages that
+  // carried files. Bytes are not stored — files are analysed when sent; the AI's
+  // reply captures the result. Null for plain text messages.
+  attachments String?
   createdAt DateTime @default(now())
 
   @@index([conversationId, createdAt])
