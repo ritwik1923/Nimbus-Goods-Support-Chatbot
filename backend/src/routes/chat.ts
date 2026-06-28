@@ -2,13 +2,14 @@ import { Router } from "express";
 import { z } from "zod";
 import { handleUserMessage, getConversation } from "../services/chatService.js";
 import { chatMessageSchema } from "../middleware/validate.js";
+import { rateLimiter } from "../middleware/rateLimiter.js";
 import { HttpError } from "../middleware/errorHandler.js";
 
 export const chatRouter = Router();
 
 // POST /chat/message — accept a user message, return the AI reply.
 // Async errors are forwarded to the central error handler via next().
-chatRouter.post("/message", async (req, res, next) => {
+chatRouter.post("/message", rateLimiter(), async (req, res, next) => {
   try {
     const parsed = chatMessageSchema.safeParse(req.body);
     if (!parsed.success) {

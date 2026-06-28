@@ -24,7 +24,7 @@ const KNOWLEDGE: Array<{ topic: string; content: string }> = [
   {
     topic: "support_hours",
     content:
-      "Human support is available Monday-Friday, 9am-6pm ET. The AI agent is available 24/7. Email: support@nimbusgoods.example.",
+      "Human support is available Monday-Friday, 9am-6pm ET. The AI agent is available 24/7. Email: support@nimbusgoods.com.",
   },
   {
     topic: "payment_methods",

@@ -1,0 +1,15 @@
+# Fly.io config — Spur chat frontend (static Svelte bundle served by nginx).
+app = "spur-nimbus-web"
+primary_region = "bom"
+
+[build]
+  [build.args]
+    # Compile-time API base URL (the deployed backend app).
+    VITE_API_BASE_URL = "https://spur-nimbus-api.fly.dev"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 0

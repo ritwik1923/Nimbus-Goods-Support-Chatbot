@@ -23,13 +23,18 @@ export interface Conversation {
   messages: ChatMessage[];
 }
 
+export interface AppConfig {
+  maxMessageChars: number;
+}
+
 /** Extract a clean error message from a non-2xx response. */
 async function errorMessage(res: Response): Promise<string> {
+  const fallback = `Request failed (${res.status})`;
   try {
     const body = (await res.json()) as { error?: string };
-    return body.error ?? `Request failed (${res.status})`;
+    return body.error ?? fallback;
   } catch {
-    return `Request failed (${res.status})`;
+    return fallback;
   }
 }
 
@@ -48,4 +53,10 @@ export async function fetchConversation(sessionId: string): Promise<Conversation
   if (res.status === 404) return null;
   if (!res.ok) throw new Error(await errorMessage(res));
   return (await res.json()) as Conversation;
+}
+
+export async function fetchConfig(): Promise<AppConfig> {
+  const res = await fetch(`${BASE_URL}/config`);
+  if (!res.ok) throw new Error(await errorMessage(res));
+  return (await res.json()) as AppConfig;
 }
