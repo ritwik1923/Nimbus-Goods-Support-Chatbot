@@ -14,6 +14,12 @@ app.get("/health", (_req, res) => {
   res.json({ status: "ok" });
 });
 
+// Client-relevant configuration, so the frontend has a single source of truth
+// for limits (e.g. the max message length it validates/truncates against).
+app.get("/config", (_req, res) => {
+  res.json({ maxMessageChars: env.MAX_MESSAGE_CHARS });
+});
+
 app.use("/chat", chatRouter);
 
 app.use(notFound);

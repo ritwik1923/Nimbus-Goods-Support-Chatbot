@@ -2,15 +2,15 @@ import { env } from "../config/env.js";
 import type { ChatMessage } from "../domain/types.js";
 import { getKnowledgeBlock } from "./knowledge.js";
 
-// All knowledge of the LLM provider is contained in this module. Swapping
-// providers (or channels — WhatsApp, IG) means changing only this file: the
-// rest of the app calls generateReply() and gets a string back.
+// All provider-specific knowledge lives behind the LlmProvider interface.
+// Swapping providers (or channels — WhatsApp, IG) means adding a new provider
+// implementation; generateReply() and the rest of the app are unchanged (OCP).
+// generateReply depends only on the interface and takes the provider as an
+// argument (DIP), so it stays provider-agnostic and is testable with a fake.
 //
-// We call Mistral's OpenAI-compatible Chat Completions REST endpoint directly
-// via fetch (Node 20+ has global fetch), which keeps the dependency surface
-// small and gives us precise control over the request timeout.
-
-const MISTRAL_URL = "https://api.mistral.ai/v1/chat/completions";
+// The Mistral provider below calls Mistral's OpenAI-compatible Chat Completions
+// REST endpoint directly via fetch (Node 20+ has global fetch), keeping the
+// dependency surface small and giving precise control over the request timeout.
 
 /** Categorised LLM failure so callers can react (e.g. escalate to a human). */
 export type LlmErrorKind =
@@ -49,9 +49,19 @@ export function friendlyMessage(kind: LlmErrorKind): string {
   }
 }
 
-interface ApiMessage {
+/** A single chat turn in the provider-neutral, OpenAI-compatible format. */
+export interface ApiMessage {
   role: "system" | "user" | "assistant";
   content: string;
+}
+
+/**
+ * Transport abstraction over an LLM. Implementations own all provider-specific
+ * concerns (endpoint, auth, request/response shape, error classification) and
+ * return the assistant's reply text, throwing {@link LlmError} on any failure.
+ */
+export interface LlmProvider {
+  complete(messages: ApiMessage[]): Promise<string>;
 }
 
 function buildSystemPrompt(knowledge: string): string {
@@ -83,70 +93,16 @@ function toApiMessages(
   return messages;
 }
 
+// ---- Mistral provider -------------------------------------------------------
+
+const MISTRAL_URL = "https://api.mistral.ai/v1/chat/completions";
+
 function classifyStatus(status: number): LlmErrorKind {
   if (status === 401 || status === 403) return "auth";
   if (status === 429) return "rate_limit";
   if (status === 400 || status === 422) return "bad_request";
   if (status >= 500) return "overloaded";
   return "unknown";
-}
-
-/**
- * Generate an assistant reply for `userMessage` given prior `history`.
- * Throws {@link LlmError} on any provider failure so the caller can decide how
- * to surface it (friendly message, retry, human handoff).
- */
-export async function generateReply(
-  history: ChatMessage[],
-  userMessage: string,
-): Promise<string> {
-  const knowledge = await getKnowledgeBlock();
-
-  let response: Response;
-  try {
-    response = await fetch(MISTRAL_URL, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${env.MISTRAL_API_KEY}`,
-      },
-      body: JSON.stringify({
-        model: env.MISTRAL_MODEL,
-        max_tokens: env.LLM_MAX_TOKENS,
-        messages: toApiMessages(knowledge, history, userMessage),
-      }),
-      signal: AbortSignal.timeout(env.LLM_TIMEOUT_MS),
-    });
-  } catch (err) {
-    // AbortSignal.timeout fires a TimeoutError; any other fetch rejection is a
-    // connection-level failure (DNS, refused, network down). Both are retryable
-    // but distinct, so the user sees an accurate friendly message.
-    const isTimeout = err instanceof Error && err.name === "TimeoutError";
-    throw new LlmError(
-      isTimeout ? "timeout" : "network",
-      isTimeout ? "LLM request timed out." : "Could not reach the LLM provider.",
-      { cause: err },
-    );
-  }
-
-  if (!response.ok) {
-    const kind = classifyStatus(response.status);
-    const detail = await response.text().catch(() => "");
-    throw new LlmError(kind, `Mistral API error ${response.status}: ${detail.slice(0, 300)}`);
-  }
-
-  let data: unknown;
-  try {
-    data = await response.json();
-  } catch (err) {
-    throw new LlmError("unknown", "Could not parse LLM response.", { cause: err });
-  }
-
-  const text = extractText(data);
-  if (!text) {
-    throw new LlmError("unknown", "LLM returned an empty response.");
-  }
-  return text;
 }
 
 function extractText(data: unknown): string {
@@ -161,4 +117,74 @@ function extractText(data: unknown): string {
       .trim();
   }
   return "";
+}
+
+/** Mistral implementation of {@link LlmProvider}. */
+export const mistralProvider: LlmProvider = {
+  async complete(messages: ApiMessage[]): Promise<string> {
+    let response: Response;
+    try {
+      response = await fetch(MISTRAL_URL, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${env.MISTRAL_API_KEY}`,
+        },
+        body: JSON.stringify({
+          model: env.MISTRAL_MODEL,
+          max_tokens: env.LLM_MAX_TOKENS,
+          messages,
+        }),
+        signal: AbortSignal.timeout(env.LLM_TIMEOUT_MS),
+      });
+    } catch (err) {
+      // AbortSignal.timeout fires a TimeoutError; any other fetch rejection is a
+      // connection-level failure (DNS, refused, network down). Both are retryable
+      // but distinct, so the user sees an accurate friendly message.
+      const isTimeout = err instanceof Error && err.name === "TimeoutError";
+      throw new LlmError(
+        isTimeout ? "timeout" : "network",
+        isTimeout ? "LLM request timed out." : "Could not reach the LLM provider.",
+        { cause: err },
+      );
+    }
+
+    if (!response.ok) {
+      const kind = classifyStatus(response.status);
+      const detail = await response.text().catch(() => "");
+      throw new LlmError(kind, `Mistral API error ${response.status}: ${detail.slice(0, 300)}`);
+    }
+
+    let data: unknown;
+    try {
+      data = await response.json();
+    } catch (err) {
+      throw new LlmError("unknown", "Could not parse LLM response.", { cause: err });
+    }
+
+    const text = extractText(data);
+    if (!text) {
+      throw new LlmError("unknown", "LLM returned an empty response.");
+    }
+    return text;
+  },
+};
+
+// ---- Application entry point ------------------------------------------------
+
+/**
+ * Generate an assistant reply for `userMessage` given prior `history`.
+ * Provider-agnostic: it assembles the prompt + context and delegates transport
+ * to `provider` (Mistral by default; inject a fake in tests). Throws
+ * {@link LlmError} on any provider failure so the caller can decide how to
+ * surface it (friendly message, retry, human handoff).
+ */
+export async function generateReply(
+  history: ChatMessage[],
+  userMessage: string,
+  provider: LlmProvider = mistralProvider,
+): Promise<string> {
+  const knowledge = await getKnowledgeBlock();
+  const messages = toApiMessages(knowledge, history, userMessage);
+  return provider.complete(messages);
 }

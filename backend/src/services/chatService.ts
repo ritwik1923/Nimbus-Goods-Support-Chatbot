@@ -1,6 +1,6 @@
 import { prisma } from "../db/client.js";
 import { env } from "../config/env.js";
-import type { ChatMessage, ChatReply, Sender } from "../domain/types.js";
+import { isSender, type ChatMessage, type ChatReply, type Sender } from "../domain/types.js";
 import { generateReply, friendlyMessage, LlmError } from "./llmService.js";
 
 // After this many recent LLM failures in a conversation, stop retrying the bot
@@ -16,7 +16,10 @@ function toChatMessage(m: {
 }): ChatMessage {
   return {
     id: m.id,
-    sender: m.sender as Sender,
+    // The DB column is a plain string; validate it back into the domain enum at
+    // the boundary rather than trusting it with an unchecked cast. Unknown
+    // values fall back to "system" (rendered as an informational bubble).
+    sender: isSender(m.sender) ? m.sender : "system",
     text: m.text,
     createdAt: m.createdAt.toISOString(),
   };
@@ -35,6 +38,57 @@ function buildHandoffSummary(history: ChatMessage[], latestUserMessage: string):
     .map((m) => `- ${m.text}`)
     .join("\n");
   return `The AI agent could not answer after repeated attempts. Recent customer messages:\n${recentUser}`;
+}
+
+/**
+ * Failure/escalation policy for a single LLM error: record the failure as a
+ * system message, and if failures have repeated recently, hand off to a human
+ * (persisting a context summary). Returns the reply to surface to the user.
+ * Kept separate from the happy-path orchestration in {@link handleUserMessage}.
+ */
+async function handleLlmFailure(
+  conversationId: string,
+  history: ChatMessage[],
+  message: string,
+  err: unknown,
+  alreadyEscalated: boolean,
+): Promise<ChatReply> {
+  const kind = err instanceof LlmError ? err.kind : "unknown";
+  console.error(`LLM failure (${kind}) for conversation ${conversationId}:`, err);
+
+  // Record the failure as a system message so it shows up on reload.
+  const friendly = friendlyMessage(kind);
+  await persistMessage(conversationId, "system", friendly);
+
+  // If we've already handed off to a human, don't re-escalate on every
+  // subsequent failure — that would spam duplicate handoff messages. Just
+  // surface the friendly failure and keep the conversation flagged.
+  if (alreadyEscalated) {
+    return { reply: friendly, sessionId: conversationId, needsHuman: true };
+  }
+
+  // Count recent failures to decide whether to escalate to a human.
+  const recentSystemFailures = await prisma.message.count({
+    where: {
+      conversationId,
+      sender: "system",
+      createdAt: { gte: new Date(Date.now() - 10 * 60_000) }, // last 10 min
+    },
+  });
+
+  if (recentSystemFailures >= FAILURE_THRESHOLD) {
+    const summary = buildHandoffSummary(history, message);
+    await prisma.conversation.update({
+      where: { id: conversationId },
+      data: { needsHuman: true, handoffSummary: summary },
+    });
+    const escalation =
+      "I'm having trouble answering right now, so I'm connecting you with a human agent who can help. They'll have the context of our conversation.";
+    await persistMessage(conversationId, "system", escalation);
+    return { reply: escalation, sessionId: conversationId, needsHuman: true };
+  }
+
+  return { reply: friendly, sessionId: conversationId, needsHuman: false };
 }
 
 /** Fetch the full message history for a conversation (used to render on reload). */
@@ -99,34 +153,6 @@ export async function handleUserMessage(
     }
     return { reply, sessionId: conversationId, needsHuman: false };
   } catch (err) {
-    const kind = err instanceof LlmError ? err.kind : "unknown";
-    console.error(`LLM failure (${kind}) for conversation ${conversationId}:`, err);
-
-    // Record the failure as a system message so it shows up on reload.
-    const friendly = friendlyMessage(kind);
-    await persistMessage(conversationId, "system", friendly);
-
-    // Count recent failures to decide whether to escalate to a human.
-    const recentSystemFailures = await prisma.message.count({
-      where: {
-        conversationId,
-        sender: "system",
-        createdAt: { gte: new Date(Date.now() - 10 * 60_000) }, // last 10 min
-      },
-    });
-
-    if (recentSystemFailures >= FAILURE_THRESHOLD) {
-      const summary = buildHandoffSummary(history, message);
-      await prisma.conversation.update({
-        where: { id: conversationId },
-        data: { needsHuman: true, handoffSummary: summary },
-      });
-      const escalation =
-        "I'm having trouble answering right now, so I'm connecting you with a human agent who can help. They'll have the context of our conversation.";
-      await persistMessage(conversationId, "system", escalation);
-      return { reply: escalation, sessionId: conversationId, needsHuman: true };
-    }
-
-    return { reply: friendly, sessionId: conversationId, needsHuman: false };
+    return handleLlmFailure(conversationId, history, message, err, conversation?.needsHuman ?? false);
   }
 }

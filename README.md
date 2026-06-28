@@ -58,6 +58,8 @@ re-seeds).
 | `MAX_MESSAGE_CHARS`  | no       | `4000`                | Long messages are truncated to this length.        |
 | `LLM_TIMEOUT_MS`     | no       | `30000`               | Per-request LLM timeout.                           |
 | `CORS_ORIGIN`        | no       | `http://localhost:5173` | Comma-separated allowed frontend origins.        |
+| `REQ_RATE_LIMIT_WINDOW_MS` | no | `30000`               | Rate-limit window per session/IP (ms).             |
+| `REQ_RATE_LIMIT_MAX` | no       | `70`                  | Max requests allowed per window per session/IP.    |
 
 The startup config is validated with zod — a missing/invalid value fails fast
 with a clear message instead of crashing later.
@@ -100,6 +102,11 @@ Returns the full persisted history so the UI can rehydrate on reload:
 ### `GET /health`
 
 `{ "status": "ok" }`
+
+### `GET /config`
+
+Client-relevant limits so the frontend has a single source of truth:
+`{ "maxMessageChars": number }`
 
 ---
 
@@ -163,6 +170,10 @@ domain/types.ts       shared domain types (single source of truth)
   marks the conversation `needsHuman`, stores a short summary of the customer's
   recent messages for a human agent, and tells the user it's connecting them to
   a person. A later successful reply clears the escalation.
+- **Rate limiting.** A lightweight in-memory limiter (`middleware/rateLimiter.ts`)
+  caps requests per session (falling back to IP) — `REQ_RATE_LIMIT_MAX` requests
+  per `REQ_RATE_LIMIT_WINDOW_MS` window — returning `429` with a `Retry-After`
+  header when exceeded. Protects the LLM budget from a runaway client.
 - **Input validation.** Empty/whitespace messages are rejected (400); malformed
   JSON returns a clean 400; oversized bodies return 413; long-but-valid messages
   are truncated rather than refused.
@@ -196,6 +207,7 @@ domain/types.ts       shared domain types (single source of truth)
   windowing) with the LLM mocked, plus a couple of API integration tests.
 - **Real human-handoff** — escalation currently flags the conversation and
   stores a summary; a production version would route to an agent inbox / ticket.
-- **Rate limiting & abuse protection** — per-IP/session rate limits and a
-  proper request log would be next for a public deployment.
+- **Distributed rate limiting** — the current limiter is in-memory (per
+  process); a public, multi-instance deployment would move it to Redis and add a
+  proper request log.
 - **Auth & multi-tenancy** — out of scope here; sessions are anonymous.

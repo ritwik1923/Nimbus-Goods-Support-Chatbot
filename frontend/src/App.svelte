@@ -3,11 +3,15 @@
   import {
     sendMessage,
     fetchConversation,
+    fetchConfig,
     type ChatMessage,
+    type Sender,
   } from "./lib/api";
 
   const SESSION_KEY = "spur_chat_session_id";
-  const MAX_CHARS = 4000;
+  // Fallback only — the authoritative limit is fetched from the backend (which
+  // owns validation/truncation) so the two can never drift apart.
+  const FALLBACK_MAX_CHARS = 4000;
 
   let messages = $state<ChatMessage[]>([]);
   let input = $state("");
@@ -15,16 +19,57 @@
   let needsHuman = $state(false);
   let loadError = $state<string | null>(null);
   let sessionId = $state<string | undefined>(undefined);
+  let maxChars = $state(FALLBACK_MAX_CHARS);
   let listEl: HTMLDivElement | null = $state(null);
+  // Whether the view is pinned to the bottom. Stays true until the user scrolls
+  // up to read earlier messages, at which point auto-scroll politely pauses.
+  let atBottom = $state(true);
 
-  const overLimit = $derived(input.length > MAX_CHARS);
+  const overLimit = $derived(input.length > maxChars);
   const canSend = $derived(input.trim().length > 0 && !sending && !overLimit);
 
-  // Rehydrate a previous conversation from localStorage on load.
+  // Build a client-side ChatMessage. Centralises the id/timestamp shape so the
+  // optimistic, reply, and error messages below stay consistent.
+  function makeMessage(sender: Sender, text: string, idPrefix: string): ChatMessage {
+    return {
+      id: `${idPrefix}-${Date.now()}`,
+      sender,
+      text,
+      createdAt: new Date().toISOString(),
+    };
+  }
+
+  // On load: pull the server's message limit and rehydrate any prior conversation.
   $effect(() => {
+    void loadConfig();
     const saved = localStorage.getItem(SESSION_KEY);
     if (saved) void loadHistory(saved);
   });
+
+  async function loadConfig() {
+    try {
+      const config = await fetchConfig();
+      maxChars = config.maxMessageChars;
+    } catch {
+      // Keep the fallback limit; the server still enforces the real one.
+    }
+  }
+
+  // Auto-scroll to the latest message. Re-runs whenever a message is added or
+  // the typing indicator toggles (the reads below register those dependencies).
+  // We only force-scroll when the user is already at the bottom, so scrolling up
+  // to read history isn't interrupted by incoming replies.
+  $effect(() => {
+    messages.length; // track: new messages
+    sending; // track: typing indicator appearing/disappearing
+    void scrollToBottom();
+  });
+
+  // Track how close the user is to the bottom (within a small threshold).
+  function onScroll() {
+    if (!listEl) return;
+    atBottom = listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight < 80;
+  }
 
   async function loadHistory(id: string) {
     try {
@@ -33,7 +78,7 @@
         sessionId = convo.sessionId;
         messages = convo.messages;
         needsHuman = convo.needsHuman;
-        await scrollToBottom();
+        // The auto-scroll effect lands us at the latest message on load.
       } else {
         // Stale id (e.g. DB reset) — start fresh.
         localStorage.removeItem(SESSION_KEY);
@@ -43,9 +88,14 @@
     }
   }
 
-  async function scrollToBottom() {
+  // Reads `atBottom` only after `tick()` so this never registers as a
+  // dependency of the auto-scroll effect (which would cause it to loop).
+  async function scrollToBottom(force = false) {
     await tick();
-    if (listEl) listEl.scrollTop = listEl.scrollHeight;
+    if (listEl && (force || atBottom)) {
+      listEl.scrollTop = listEl.scrollHeight;
+      atBottom = true;
+    }
   }
 
   async function handleSend() {
@@ -55,47 +105,26 @@
     loadError = null;
 
     // Optimistically render the user's message.
-    const optimistic: ChatMessage = {
-      id: `local-${Date.now()}`,
-      sender: "user",
-      text,
-      createdAt: new Date().toISOString(),
-    };
-    messages = [...messages, optimistic];
+    messages = [...messages, makeMessage("user", text, "local")];
     sending = true;
-    await scrollToBottom();
+    // Sending re-pins the view: the user always wants to see their own message
+    // and the reply, even if they'd scrolled up. The auto-scroll effect (which
+    // fires on the messages/sending change above) does the actual scrolling.
+    atBottom = true;
 
     try {
       const result = await sendMessage(text, sessionId);
       sessionId = result.sessionId;
       localStorage.setItem(SESSION_KEY, result.sessionId);
       needsHuman = result.needsHuman;
-      messages = [
-        ...messages,
-        {
-          id: `ai-${Date.now()}`,
-          sender: needsHuman ? "system" : "ai",
-          text: result.reply,
-          createdAt: new Date().toISOString(),
-        },
-      ];
+      messages = [...messages, makeMessage(needsHuman ? "system" : "ai", result.reply, "ai")];
     } catch (err) {
       // Network/server failure that never reached a reply — surface cleanly.
-      messages = [
-        ...messages,
-        {
-          id: `err-${Date.now()}`,
-          sender: "system",
-          text:
-            err instanceof Error
-              ? err.message
-              : "Could not reach the server. Please try again.",
-          createdAt: new Date().toISOString(),
-        },
-      ];
+      const errText =
+        err instanceof Error ? err.message : "Could not reach the server. Please try again.";
+      messages = [...messages, makeMessage("system", errText, "err")];
     } finally {
       sending = false;
-      await scrollToBottom();
     }
   }
 
@@ -113,6 +142,7 @@
     messages = [];
     needsHuman = false;
     loadError = null;
+    atBottom = true;
   }
 </script>
 
@@ -126,7 +156,7 @@
       <button class="new-chat" onclick={startNewChat} title="Start a new chat">New chat</button>
     </header>
 
-    <div class="messages" bind:this={listEl}>
+    <div class="messages" bind:this={listEl} onscroll={onScroll}>
       {#if messages.length === 0}
         <div class="empty">
           <p>👋 Hi! Ask me about shipping, returns, payment methods, or support hours.</p>
@@ -147,6 +177,12 @@
         </div>
       {/if}
     </div>
+
+    {#if !atBottom && messages.length > 0}
+      <button class="jump" onclick={() => scrollToBottom(true)} title="Scroll to latest">
+        ↓ Latest
+      </button>
+    {/if}
 
     {#if needsHuman}
       <div class="banner">A human agent has been notified and will follow up.</div>
@@ -169,7 +205,7 @@
     </div>
     {#if overLimit}
       <div class="hint error">
-        Message is too long ({input.length}/{MAX_CHARS}). Please shorten it.
+        Message is too long ({input.length}/{maxChars}). Please shorten it.
       </div>
     {/if}
   </div>
@@ -185,6 +221,7 @@
   }
 
   .widget {
+    position: relative;
     width: 100%;
     max-width: 420px;
     height: 640px;
@@ -195,6 +232,27 @@
     border-radius: 16px;
     box-shadow: 0 10px 40px rgba(0, 0, 0, 0.12);
     overflow: hidden;
+  }
+
+  /* Appears only when auto-scroll is paused (user scrolled up). */
+  .jump {
+    position: absolute;
+    left: 50%;
+    bottom: 76px;
+    transform: translateX(-50%);
+    background: #4f46e5;
+    color: #fff;
+    border: none;
+    border-radius: 999px;
+    padding: 6px 14px;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    box-shadow: 0 4px 12px rgba(79, 70, 229, 0.4);
+    z-index: 2;
+  }
+  .jump:hover {
+    background: #4338ca;
   }
 
   .header {

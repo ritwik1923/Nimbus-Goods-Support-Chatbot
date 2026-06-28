@@ -15,6 +15,8 @@ const schema = z.object({
   MAX_MESSAGE_CHARS: z.coerce.number().int().positive().default(4000),
   LLM_TIMEOUT_MS: z.coerce.number().int().positive().default(30_000),
   CORS_ORIGIN: z.string().default("http://localhost:5173"),
+  REQ_RATE_LIMIT_WINDOW_MS: z.coerce.number().int().positive().default(30_000),
+  REQ_RATE_LIMIT_MAX: z.coerce.number().int().positive().default(70),
 });
 
 const parsed = schema.safeParse(process.env);

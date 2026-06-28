@@ -1,0 +1,33 @@
+# Fly.io config — Spur chat backend (Express + Prisma + SQLite on a volume).
+app = "spur-nimbus-api"
+primary_region = "bom"
+
+[build]
+
+[env]
+  PORT = "3001"
+  NODE_ENV = "production"
+  # SQLite file lives on the mounted volume so data survives redeploys/restarts.
+  DATABASE_URL = "file:/data/dev.db"
+  # Allowed frontend origin (the deployed web app). Override via secret/env if it changes.
+  CORS_ORIGIN = "https://spur-nimbus-web.fly.dev"
+
+[http_service]
+  internal_port = 3001
+  force_https = true
+  # SQLite is single-writer: scale to zero when idle, never fan out to >1 machine.
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 0
+
+  [[http_service.checks]]
+    interval = "15s"
+    timeout = "2s"
+    grace_period = "10s"
+    method = "GET"
+    path = "/health"
+
+# Persistent volume backing the SQLite database (created via `fly volumes create`).
+[[mounts]]
+  source = "spur_data"
+  destination = "/data"
